@@ -61,7 +61,7 @@
   #toc .l2 { padding-left: 18px; } #toc .l3 { padding-left: 30px; }
   #toc .l4 { padding-left: 42px; } #toc .l5, #toc .l6 { padding-left: 54px; }
   #content { flex: 1; min-width: 0; overflow: auto; }
-  article { max-width: 900px; margin: 0 auto; padding: 32px 40px 80px; zoom: var(--zoom, 1); }
+  article { --gutter: 40px; max-width: 900px; margin: 0 auto; padding: 32px var(--gutter) 80px; zoom: var(--zoom, 1); }
   /* Drop zone */
   #drop {
     margin: 60px auto; max-width: 560px; padding: 60px 30px; text-align: center;
@@ -88,6 +88,13 @@
   .md hr { height: .25em; border: 0; background: var(--border); margin: 24px 0; }
   .md img { max-width: 100%; }
   .md table { border-collapse: collapse; display: block; max-width: 100%; overflow: auto; width: max-content; }
+  /* Fit wide tables (View menu, W): a table wider than the text column is centred on it and may spread into the
+     side margins, up to the window width; only beyond that does it scroll. fitTables() sets --content-w (the width
+     of #content in the article's own, zoomed pixels) and each table's --dx (its shift from its static position). */
+  @media screen {
+    body.fit-tables .md table.wide { position: relative; left: var(--dx, 0px); max-width: calc(var(--content-w, 100%) - 2 * var(--gutter)); }
+    body.measuring-tables .md table { max-width: none !important; position: static !important; }
+  }
   .md th, .md td { border: 1px solid var(--border); padding: 6px 13px; }
   .md th { font-weight: 600; background: var(--code-bg); }
   .md tr:nth-child(2n) { background: var(--code-bg); }
@@ -178,7 +185,7 @@
   .rv-card textarea { width: 100%; font: inherit; font-size: 13px; resize: vertical; border: 1px solid var(--border); border-radius: 6px; background: var(--bg); color: var(--fg); padding: 6px 8px; margin: 4px 0; display: block; }
   .rv-card textarea:focus { outline: none; border-color: var(--accent); }
   .rv-card textarea.sugg { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
-  @media (max-width: 800px) { #toc { display: none; } article { padding: 20px; } }
+  @media (max-width: 800px) { #toc { display: none; } article { --gutter: 20px; padding: 20px var(--gutter); } }
   @media print {
     #toolbar, #toc, #find, #review, #comment-btn { display: none !important; }
     #content { overflow: visible; } article { max-width: none; padding: 0; }
@@ -443,6 +450,7 @@
       blocks.forEach((pre, i) => pre.replaceWith(divs[i]));
     }
 
+    fitTables();
     if (keep) content.scrollTop = scrollTop; // diagrams change the layout height, so restore again
     else if (location.hash) { const el = document.getElementById(decodeURIComponent(location.hash.slice(1))); el?.scrollIntoView(); }
     document.dispatchEvent(new CustomEvent('mdv-rendered'));
@@ -543,9 +551,45 @@
     document.documentElement.style.setProperty('--zoom', zoom);
     localStorage.setItem('mdv-zoom', zoom);
     const el = $('#zoom'); el.textContent = `${Math.round(zoom * 100)}%`; el.style.display = zoom === 1 ? 'none' : 'inline';
+    fitTables();
   }
   $('#zoom').addEventListener('click', () => setZoom(1));
   setZoom(zoom);
+
+  // Fit wide tables: let a table that overflows the 900px text column use the empty space either side of it
+  // (centred on the column) before it has to scroll. On unless turned off; W or View › Fit Wide Tables toggles.
+  function fitTables() {
+    const content = $('#content'), article = $('article');
+    const contentW = Math.floor(content.clientWidth / zoom);
+    article.style.setProperty('--content-w', `${contentW}px`);
+    const tables = out.querySelectorAll('table');
+    if (!tables.length) return;
+    // Pass 1: each table's natural width (no max-width) against the text column decides which are wide.
+    document.body.classList.add('measuring-tables');
+    const colW = out.getBoundingClientRect().width;
+    const natural = [...tables].map(t => t.getBoundingClientRect().width);
+    document.body.classList.remove('measuring-tables');
+    tables.forEach((t, i) => { t.classList.toggle('wide', natural[i] > colW + 0.5); t.style.removeProperty('--dx'); });
+    // Pass 2: in the final (capped) layout, whose scrollbar state is the one the reader sees, shift each wide table
+    // so it is centred on the text column rather than on its own container (it may sit in a list item).
+    const col = out.getBoundingClientRect();
+    const capPx = (contentW - 2 * parseFloat(getComputedStyle(article).getPropertyValue('--gutter'))) * zoom;
+    const shifts = [...tables].map((t, i) => t.classList.contains('wide') ? col.left + col.width / 2 - Math.min(natural[i], capPx) / 2 - t.getBoundingClientRect().left : null);
+    tables.forEach((t, i) => { if (shifts[i] !== null) t.style.setProperty('--dx', `${shifts[i] / zoom}px`); });
+    // The shift itself can change which scrollbars show (a nested table may have overflowed before it moved),
+    // so remeasure once and absorb any remaining offset.
+    const col2 = out.getBoundingClientRect();
+    tables.forEach((t, i) => {
+      if (shifts[i] === null) return;
+      const r = t.getBoundingClientRect(), off = col2.left + col2.width / 2 - r.width / 2 - r.left;
+      if (Math.abs(off) > 0.5) t.style.setProperty('--dx', `${(shifts[i] + off) / zoom}px`);
+    });
+  }
+  function applyFitTables(on) { document.body.classList.toggle('fit-tables', on); }
+  function setFitTables(on) { applyFitTables(on); localStorage.setItem('mdv-fit', on ? 'on' : 'off'); }
+  applyFitTables(localStorage.getItem('mdv-fit') !== 'off');
+  new ResizeObserver(() => fitTables()).observe($('#content'));
+  out.addEventListener('load', () => fitTables(), true); // an image that arrives later can widen its table
 
   // Lightbox: click a diagram or image to view it full-window with pan and zoom.
   const lightbox = $('#lightbox'), stage = lightbox.querySelector('.stage'), lbLabel = lightbox.querySelector('.bar span');
@@ -745,6 +789,7 @@
     else if (e.key === 'd') $('#btn-theme').click(); else if (e.key === 'p') { e.preventDefault(); print(); }
     else if (e.key === 'f' || e.key === '/') { e.preventDefault(); openFind(); }
     else if (e.key === 'c') setReviewing(!isReviewing());
+    else if (e.key === 'w') setFitTables(!document.body.classList.contains('fit-tables'));
   });
 
   // ---------- Review mode ----------
@@ -1118,8 +1163,11 @@
     });
     // Files: Finder / Dock / command line, drag and drop, change notifications, menu.
     listen('open-file', (e) => { location.hash = ''; openPath(e.payload); });
-    // Theme and TOC choices are shared between windows through localStorage.
-    addEventListener('storage', (e) => { if (e.key === 'mdv-theme' && e.newValue && e.newValue !== theme) applyTheme(e.newValue); });
+    // Theme, TOC and table choices are shared between windows through localStorage.
+    addEventListener('storage', (e) => {
+      if (e.key === 'mdv-theme' && e.newValue && e.newValue !== theme) applyTheme(e.newValue);
+      else if (e.key === 'mdv-fit' && e.newValue) applyFitTables(e.newValue !== 'off');
+    });
     listen('tauri://drag-enter', () => document.body.classList.add('dragging'));
     listen('tauri://drag-leave', () => document.body.classList.remove('dragging'));
     listen('tauri://drag-drop', (e) => { document.body.classList.remove('dragging'); const p = e.payload.paths?.[0]; if (p) { location.hash = ''; openPath(p); } });
@@ -1128,6 +1176,7 @@
       const id = e.payload;
       if (id === 'open') pick(); else if (id === 'reload') reload(); else if (id === 'print') print();
       else if (id === 'toc') $('#btn-toc').click(); else if (id === 'theme') $('#btn-theme').click();
+      else if (id === 'fit-tables') setFitTables(!document.body.classList.contains('fit-tables'));
       else if (id === 'find') openFind(); else if (id === 'find-next') findStep(1); else if (id === 'find-prev') findStep(-1);
       else if (id === 'review') setReviewing(!isReviewing()); else if (id === 'comment') commentOnSelection();
       else if (id === 'update') checkForUpdates(true);

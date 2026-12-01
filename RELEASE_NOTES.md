@@ -1,3 +1,3 @@
-## 1.6.2
+## 1.7.0
 
-- Fixed: while typing a search, a match that stopped matching could keep its highlight (for example the orange current-match colour on a dash after `-` became `-1`) until something else repainted that part of the page. This is a WebKit repaint bug in the system web view; the viewer now updates its highlights in a way that avoids it.
+- Wide tables no longer have to scroll inside the text column: a table wider than the column is centred on it and spreads into the empty side margins, up to the window width. **View › Toggle Fit Wide Tables** (`w`, ⌘⇧W) switches back to the GitHub behaviour of scrolling within the column; the choice is remembered and shared between windows.
