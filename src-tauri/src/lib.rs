@@ -570,6 +570,7 @@ fn build_menu(app: &AppHandle) -> tauri::Result<()> {
     let print = MenuItemBuilder::with_id("print", "Print…").accelerator("CmdOrCtrl+P").build(app)?;
     let toc = MenuItemBuilder::with_id("toc", "Toggle Table of Contents").accelerator("CmdOrCtrl+Shift+T").build(app)?;
     let theme = MenuItemBuilder::with_id("theme", "Toggle Dark Mode").accelerator("CmdOrCtrl+Shift+D").build(app)?;
+    let fit_tables = MenuItemBuilder::with_id("fit-tables", "Toggle Fit Wide Tables").accelerator("CmdOrCtrl+Shift+W").build(app)?;
     let find = MenuItemBuilder::with_id("find", "Find…").accelerator("CmdOrCtrl+F").build(app)?;
     let find_next = MenuItemBuilder::with_id("find-next", "Find Next").accelerator("CmdOrCtrl+G").build(app)?;
     let find_prev = MenuItemBuilder::with_id("find-prev", "Find Previous").accelerator("CmdOrCtrl+Shift+G").build(app)?;
@@ -608,7 +609,7 @@ fn build_menu(app: &AppHandle) -> tauri::Result<()> {
         .undo().redo().separator().cut().copy().paste().select_all().separator().item(&find).item(&find_next).item(&find_prev)
         .build()?;
     let view = SubmenuBuilder::new(app, "View")
-        .item(&back).item(&forward).separator().item(&toc).item(&theme).separator().item(&review).item(&comment).separator().item(&zoom_in).item(&zoom_out).item(&zoom_reset).separator().item(&tabs).separator().fullscreen();
+        .item(&back).item(&forward).separator().item(&toc).item(&theme).item(&fit_tables).separator().item(&review).item(&comment).separator().item(&zoom_in).item(&zoom_out).item(&zoom_reset).separator().item(&tabs).separator().fullscreen();
     #[cfg(not(target_os = "macos"))]
     let view = view.separator().item(&update);
     let view = view.build()?;

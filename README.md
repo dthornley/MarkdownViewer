@@ -131,9 +131,12 @@ Comments are stored beside the document as `<file>.review.json` (in the app and 
 | `⌘F`, `f` or `/` | Find in page; `↩` / `⇧↩` (or `⌘G` / `⌘⇧G`) step through matches, `Esc` closes |
 | `c` | Toggle review mode (`⌘⇧R` in the app; `⌘⇧M` comments on the selection) |
 | `d` | Toggle dark mode |
+| `w` | Toggle fitting wide tables to the window (`⌘⇧W` in the app) |
 | `p` | Print |
 | `⌘[` / `⌘]` | Back / forward between documents opened by following links (app; the browser's own history does this when served) |
 | click a diagram or image | Open it full-window: scroll to zoom, drag to pan, `+` `-` `0`, `Esc` to close |
+
+A table wider than the text column is centred on it and spreads into the side margins, as far as the window allows, before it has to scroll; **Fit Wide Tables** (`w`) turns that off so wide tables stay within the column and scroll, as on GitHub. The choice is remembered.
 
 In the desktop app, **View › Zoom In / Zoom Out / Actual Size** (⌘+ ⌘− ⌘0) scale the document; the browser's own zoom does the same when served by `mdview`.
 
