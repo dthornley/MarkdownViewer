@@ -564,20 +564,18 @@
     article.style.setProperty('--content-w', `${contentW}px`);
     const tables = out.querySelectorAll('table');
     if (!tables.length) return;
-    // Measure each table at its natural width (no max-width, no shift) against the text column.
+    // Pass 1: each table's natural width (no max-width) against the text column decides which are wide.
     document.body.classList.add('measuring-tables');
+    const colW = out.getBoundingClientRect().width;
+    const natural = [...tables].map(t => t.getBoundingClientRect().width);
+    document.body.classList.remove('measuring-tables');
+    tables.forEach((t, i) => { t.classList.toggle('wide', natural[i] > colW + 0.5); t.style.removeProperty('--dx'); });
+    // Pass 2: in the final (capped) layout, whose scrollbar state is the one the reader sees, shift each wide table
+    // so it is centred on the text column rather than on its own container (it may sit in a list item).
     const col = out.getBoundingClientRect();
     const capPx = (contentW - 2 * parseFloat(getComputedStyle(article).getPropertyValue('--gutter'))) * zoom;
-    const rects = [...tables].map(t => t.getBoundingClientRect());
-    document.body.classList.remove('measuring-tables');
-    tables.forEach((t, i) => {
-      const wide = rects[i].width > col.width + 0.5;
-      t.classList.toggle('wide', wide);
-      // Centre on the text column, not on the table's own container (it may sit in a list item).
-      const w = Math.min(rects[i].width, capPx);
-      if (wide) t.style.setProperty('--dx', `${(col.left + col.width / 2 - w / 2 - rects[i].left) / zoom}px`);
-      else t.style.removeProperty('--dx');
-    });
+    const shifts = [...tables].map((t, i) => t.classList.contains('wide') ? col.left + col.width / 2 - Math.min(natural[i], capPx) / 2 - t.getBoundingClientRect().left : null);
+    tables.forEach((t, i) => { if (shifts[i] !== null) t.style.setProperty('--dx', `${shifts[i] / zoom}px`); });
   }
   function applyFitTables(on) { document.body.classList.toggle('fit-tables', on); }
   function setFitTables(on) { applyFitTables(on); localStorage.setItem('mdv-fit', on ? 'on' : 'off'); }
