@@ -576,6 +576,14 @@
     const capPx = (contentW - 2 * parseFloat(getComputedStyle(article).getPropertyValue('--gutter'))) * zoom;
     const shifts = [...tables].map((t, i) => t.classList.contains('wide') ? col.left + col.width / 2 - Math.min(natural[i], capPx) / 2 - t.getBoundingClientRect().left : null);
     tables.forEach((t, i) => { if (shifts[i] !== null) t.style.setProperty('--dx', `${shifts[i] / zoom}px`); });
+    // The shift itself can change which scrollbars show (a nested table may have overflowed before it moved),
+    // so remeasure once and absorb any remaining offset.
+    const col2 = out.getBoundingClientRect();
+    tables.forEach((t, i) => {
+      if (shifts[i] === null) return;
+      const r = t.getBoundingClientRect(), off = col2.left + col2.width / 2 - r.width / 2 - r.left;
+      if (Math.abs(off) > 0.5) t.style.setProperty('--dx', `${(shifts[i] + off) / zoom}px`);
+    });
   }
   function applyFitTables(on) { document.body.classList.toggle('fit-tables', on); }
   function setFitTables(on) { applyFitTables(on); localStorage.setItem('mdv-fit', on ? 'on' : 'off'); }
