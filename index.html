@@ -89,11 +89,12 @@
   .md img { max-width: 100%; }
   .md table { border-collapse: collapse; display: block; max-width: 100%; overflow: auto; width: max-content; }
   /* Fit wide tables (View menu, W): a table wider than the text column is centred on it and may spread into the
-     side margins, up to the window width; only beyond that does it scroll. --content-w is the width of #content
-     in the article's own (zoomed) pixels, kept up to date by fitTables(). */
-  body.fit-tables .md table.wide { position: relative; left: 50%; transform: translateX(-50%);
-    max-width: calc(var(--content-w, 100%) - 2 * var(--gutter)); }
-  body.measuring-tables .md table { max-width: none !important; position: static !important; transform: none !important; }
+     side margins, up to the window width; only beyond that does it scroll. fitTables() sets --content-w (the width
+     of #content in the article's own, zoomed pixels) and each table's --dx (its shift from its static position). */
+  @media screen {
+    body.fit-tables .md table.wide { position: relative; left: var(--dx, 0px); max-width: calc(var(--content-w, 100%) - 2 * var(--gutter)); }
+    body.measuring-tables .md table { max-width: none !important; position: static !important; }
+  }
   .md th, .md td { border: 1px solid var(--border); padding: 6px 13px; }
   .md th { font-weight: 600; background: var(--code-bg); }
   .md tr:nth-child(2n) { background: var(--code-bg); }
@@ -188,7 +189,6 @@
   @media print {
     #toolbar, #toc, #find, #review, #comment-btn { display: none !important; }
     #content { overflow: visible; } article { max-width: none; padding: 0; }
-    .md table.wide { position: static; transform: none; max-width: 100%; }
     .md pre { white-space: pre-wrap; }
   }
 </style>
@@ -560,22 +560,30 @@
   // (centred on the column) before it has to scroll. On unless turned off; W or View › Fit Wide Tables toggles.
   function fitTables() {
     const content = $('#content'), article = $('article');
-    article.style.setProperty('--content-w', `${Math.floor(content.clientWidth / zoom)}px`);
+    const contentW = Math.floor(content.clientWidth / zoom);
+    article.style.setProperty('--content-w', `${contentW}px`);
     const tables = out.querySelectorAll('table');
     if (!tables.length) return;
-    // Measure each table at its natural width (no max-width) against the text column.
+    // Measure each table at its natural width (no max-width, no shift) against the text column.
     document.body.classList.add('measuring-tables');
-    const colW = out.getBoundingClientRect().width;
-    const wide = [...tables].map(t => t.getBoundingClientRect().width > colW + 0.5);
+    const col = out.getBoundingClientRect();
+    const capPx = (contentW - 2 * parseFloat(getComputedStyle(article).getPropertyValue('--gutter'))) * zoom;
+    const rects = [...tables].map(t => t.getBoundingClientRect());
     document.body.classList.remove('measuring-tables');
-    tables.forEach((t, i) => t.classList.toggle('wide', wide[i]));
+    tables.forEach((t, i) => {
+      const wide = rects[i].width > col.width + 0.5;
+      t.classList.toggle('wide', wide);
+      // Centre on the text column, not on the table's own container (it may sit in a list item).
+      const w = Math.min(rects[i].width, capPx);
+      if (wide) t.style.setProperty('--dx', `${(col.left + col.width / 2 - w / 2 - rects[i].left) / zoom}px`);
+      else t.style.removeProperty('--dx');
+    });
   }
-  function setFitTables(on) {
-    document.body.classList.toggle('fit-tables', on);
-    localStorage.setItem('mdv-fit', on ? 'on' : 'off');
-  }
-  setFitTables(localStorage.getItem('mdv-fit') !== 'off');
+  function applyFitTables(on) { document.body.classList.toggle('fit-tables', on); }
+  function setFitTables(on) { applyFitTables(on); localStorage.setItem('mdv-fit', on ? 'on' : 'off'); }
+  applyFitTables(localStorage.getItem('mdv-fit') !== 'off');
   new ResizeObserver(() => fitTables()).observe($('#content'));
+  out.addEventListener('load', () => fitTables(), true); // an image that arrives later can widen its table
 
   // Lightbox: click a diagram or image to view it full-window with pan and zoom.
   const lightbox = $('#lightbox'), stage = lightbox.querySelector('.stage'), lbLabel = lightbox.querySelector('.bar span');
@@ -1152,7 +1160,7 @@
     // Theme, TOC and table choices are shared between windows through localStorage.
     addEventListener('storage', (e) => {
       if (e.key === 'mdv-theme' && e.newValue && e.newValue !== theme) applyTheme(e.newValue);
-      else if (e.key === 'mdv-fit' && e.newValue) setFitTables(e.newValue !== 'off');
+      else if (e.key === 'mdv-fit' && e.newValue) applyFitTables(e.newValue !== 'off');
     });
     listen('tauri://drag-enter', () => document.body.classList.add('dragging'));
     listen('tauri://drag-leave', () => document.body.classList.remove('dragging'));
