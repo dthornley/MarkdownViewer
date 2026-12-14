@@ -298,15 +298,20 @@ fn menu_command(app: AppHandle, id: String) {
 /// Called whenever a window starts showing a document, so this also records it.
 #[tauri::command]
 fn watch_file(app: AppHandle, window: Window, state: State<'_, AppState>, path: String) -> Result<(), String> {
-    // Only drive-letter and plain network paths; see `is_drive_path`.
     #[cfg(windows)]
-    if !is_drive_path(&path) && (unc_share(&path).is_none() || path.replace('/', "\\").starts_with(r"\\.\")) {
+    if !is_document_path(&path) {
         return Err(format!("not a file path: {path}"));
     }
     let target = PathBuf::from(&path);
     let dir = target.parent().ok_or("file has no parent directory")?.to_path_buf();
     let name = target.file_name().ok_or("path has no file name")?.to_os_string();
     let label = window.label().to_string();
+    // Record the document before watching it: where change notifications do not work (some
+    // network file systems) the window still shows this file, and may read beside it.
+    state.watchers.lock().unwrap().remove(&label);
+    state.docs.lock().unwrap().insert(label.clone(), path.clone());
+    save_session(&app);
+    add_recent(&app, &path);
     let (emit_app, emit_label, emit_path) = (app.clone(), label.clone(), path.clone());
     let mut watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
         if let Ok(ev) = res {
@@ -319,10 +324,7 @@ fn watch_file(app: AppHandle, window: Window, state: State<'_, AppState>, path: 
     .map_err(|e| e.to_string())?;
     watcher.watch(&dir, RecursiveMode::NonRecursive).map_err(|e| e.to_string())?;
     log::info!("{label} watching {}", target.display());
-    state.watchers.lock().unwrap().insert(label.clone(), watcher); // drops the previous watcher
-    state.docs.lock().unwrap().insert(label, path.clone());
-    save_session(&app);
-    add_recent(&app, &path);
+    state.watchers.lock().unwrap().insert(label, watcher);
     Ok(())
 }
 
@@ -342,13 +344,17 @@ async fn open_dialog(app: AppHandle) {
     }
 }
 
-/// Called before an update is installed (and again with `false` if it fails). The Windows
-/// installer restarts the app with the arguments it was first launched with, which would
-/// otherwise reopen just that file; the marker makes the next launch restore the session too.
+/// Called with the new version before an update is installed, and with `None` if that fails.
+/// The Windows installer restarts the app with the arguments it was first launched with, which
+/// would reopen just that file; the marker makes the first launch of the new version restore
+/// the session instead.
 #[tauri::command]
-fn note_update(app: AppHandle, pending: bool) {
+fn note_update(app: AppHandle, version: Option<String>) {
     if let Some(marker) = data_file(&app, "update-pending") {
-        let _ = if pending { std::fs::write(&marker, b"") } else { std::fs::remove_file(&marker) };
+        let _ = match version {
+            Some(v) => std::fs::write(&marker, v),
+            None => std::fs::remove_file(&marker),
+        };
     }
 }
 
@@ -440,6 +446,22 @@ fn unc_share(path: &str) -> Option<String> {
 fn is_drive_path(path: &str) -> bool {
     let b = path.as_bytes();
     b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'/' || b[2] == b'\\')
+}
+
+/// A path a window may be asked to show: drive-letter, `\\server\share\…` or its verbatim
+/// spelling `\\?\UNC\server\share\…`. Not device or other verbatim paths (`\\.\…`,
+/// `\\?\GLOBALROOT\…`), which can also lead to a network server.
+#[cfg(any(windows, test))]
+fn is_document_path(path: &str) -> bool {
+    if is_drive_path(path) {
+        return true;
+    }
+    let path = path.replace('/', "\\");
+    match path.strip_prefix(r"\\") {
+        Some(rest) if rest.starts_with('?') => rest.get(..6).is_some_and(|head| head.eq_ignore_ascii_case(r"?\UNC\")),
+        Some(rest) => !rest.starts_with(['.', '\\']) && !rest.is_empty(),
+        None => false,
+    }
 }
 
 /// Whether a window showing `doc` may read `path`: any drive-letter path, and otherwise only
@@ -1035,13 +1057,22 @@ pub fn run() {
             build_menu(&handle)?;
             handle.on_menu_event(|app, ev| on_menu(app, &ev.id().0));
 
-            // Files named on the command line; otherwise (or as well, straight after an update)
-            // the documents open when the app last quit.
-            let mut paths: Vec<PathBuf> = std::env::args().skip(1).map(PathBuf::from).filter(|p| p.is_file()).collect();
-            let after_update = data_file(&handle, "update-pending").is_some_and(|marker| std::fs::remove_file(marker).is_ok());
-            if paths.is_empty() || after_update {
-                paths.extend(read_json::<Vec<String>>(&handle, "session.json").into_iter().map(PathBuf::from).filter(|p| p.is_file()));
-            }
+            // Files named on the command line; otherwise the documents open when the app last
+            // quit. The first launch after an update (see `note_update`) also uses the session:
+            // its arguments are only a replay of an earlier launch. A marker for any other
+            // version is left over from an update that did not happen.
+            let args: Vec<PathBuf> = std::env::args().skip(1).map(PathBuf::from).filter(|p| p.is_file()).collect();
+            let session = || -> Vec<PathBuf> { read_json::<Vec<String>>(&handle, "session.json").into_iter().map(PathBuf::from).filter(|p| p.is_file()).collect() };
+            let after_update = data_file(&handle, "update-pending").is_some_and(|marker| {
+                let version = std::fs::read_to_string(&marker).unwrap_or_default();
+                let _ = std::fs::remove_file(&marker);
+                version.trim() == app.package_info().version.to_string()
+            });
+            let paths = match (args.is_empty(), after_update) {
+                (true, _) => session(),
+                (false, false) => args,
+                (false, true) => Some(session()).filter(|s| !s.is_empty()).unwrap_or(args),
+            };
             if paths.is_empty() {
                 new_window(&handle, None);
             } else {
@@ -1120,6 +1151,16 @@ mod windows_cli_tests {
         assert_eq!(unc_share(r"\\mac\home\img\b.png"), unc_share("//Mac/Home/a.md"));
         assert_eq!(unc_share(r"\\?\unc\Mac\Home\a.md"), unc_share(r"\\Mac\Home\a.md"));
         assert!(unc_share(r"\\.\pipe\x").is_some());
+    }
+
+    #[test]
+    fn is_document_path_takes_drive_and_share_paths_only() {
+        for ok in ["C:/a.md", r"c:\a.md", r"\\Mac\Home\a.md", "//Mac/Home/a.md", r"\\?\UNC\Mac\Home\a.md", r"\\?\unc\Mac\Home\a.md"] {
+            assert!(is_document_path(ok), "{ok}");
+        }
+        for bad in [r"\\?\GLOBALROOT\Device\Mup\evil\s\a.md", r"\\?\C:\a.md", r"\\.\pipe\x", r"\??\UNC\evil\s\a.md", r"\a.md", "a.md", r"\\", r"\\\evil\s", ""] {
+            assert!(!is_document_path(bad), "{bad}");
+        }
     }
 
     #[test]

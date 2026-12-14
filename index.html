@@ -1243,14 +1243,14 @@
       try {
         let total = 0, got = 0;
         showUpdate('Downloading update…');
-        await invoke('note_update', { pending: true }).catch(() => {});
+        await invoke('note_update', { version: update.version }).catch(() => {});
         await update.downloadAndInstall((ev) => {
           if (ev.event === 'Started') total = ev.data.contentLength || 0;
           else if (ev.event === 'Progress') { got += ev.data.chunkLength; showUpdate(total ? `Downloading update… ${Math.round(got / total * 100)}%` : 'Downloading update…'); }
           else if (ev.event === 'Finished') showUpdate('Installing…');
         });
         await tauri.process.relaunch();
-      } catch (e) { invoke('note_update', { pending: false }).catch(() => {}); showUpdate(`Update failed: ${e}`, [['Close', hideUpdate]]); }
+      } catch (e) { invoke('note_update', { version: null }).catch(() => {}); showUpdate(`Update failed: ${e}`, [['Close', hideUpdate]]); }
     }
     // Debug builds (the only ones with the log plugin) skip the launch check so development isn't nagged about releases.
     if (!tauri.log) setTimeout(() => checkForUpdates(false), 3000);
