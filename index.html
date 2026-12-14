@@ -1123,6 +1123,10 @@
     const toUrl = (abs) => MDV + abs.replace(/\\/g, '/').split('/').map(encodeURIComponent).join('/');
     // On Windows paths keep their backslashes, so a path that went through a URL still equals the one Rust knows the document by.
     const fromUrl = (u) => { const p = decodeURIComponent(new URL(u).pathname); return isWin ? p.replace(/^\//, '').replace(/\//g, '\\') : p; };
+    // Windows signs in to the server of any network path it touches, so a link in a document may
+    // only lead to a drive-letter path or to the share the document itself is on. Mirrors may_read in lib.rs.
+    const shareOf = (p) => { const m = /^[\\/]{2}(?:\?[\\/]UNC[\\/])?([^\\/]*)[\\/]?([^\\/]*)/i.exec(p || ''); return m ? `${m[1]}\\${m[2]}`.toLowerCase() : null; };
+    const mayFollow = (abs, from) => !isWin || /^[a-z]:[\\/]/i.test(abs) || (shareOf(abs) !== null && shareOf(abs) === shareOf(from));
     tauriDocPath = () => state.baseUrl?.startsWith(MDV) ? fromUrl(state.baseUrl) : null; tauriInvoke = invoke;
     let lastOpen = { path: null, at: 0 }, changeTimer = null;
     // Back/forward history for this window: every document shown here, with where it was scrolled to.
@@ -1160,6 +1164,7 @@
       if (href.startsWith(MDV)) {
         e.preventDefault();
         const u = new URL(href), abs = fromUrl(href), current = state.baseUrl && fromUrl(state.baseUrl);
+        if (!mayFollow(abs, current)) { showError(`This link leads to another network location and was not followed: ${abs}`); return; }
         if (abs === current) { // same document: just jump to the heading
           location.hash = u.hash; document.getElementById(decodeURIComponent(u.hash.slice(1)))?.scrollIntoView(); return;
         }
@@ -1238,13 +1243,14 @@
       try {
         let total = 0, got = 0;
         showUpdate('Downloading update…');
+        await invoke('note_update', { pending: true }).catch(() => {});
         await update.downloadAndInstall((ev) => {
           if (ev.event === 'Started') total = ev.data.contentLength || 0;
           else if (ev.event === 'Progress') { got += ev.data.chunkLength; showUpdate(total ? `Downloading update… ${Math.round(got / total * 100)}%` : 'Downloading update…'); }
           else if (ev.event === 'Finished') showUpdate('Installing…');
         });
         await tauri.process.relaunch();
-      } catch (e) { showUpdate(`Update failed: ${e}`, [['Close', hideUpdate]]); }
+      } catch (e) { invoke('note_update', { pending: false }).catch(() => {}); showUpdate(`Update failed: ${e}`, [['Close', hideUpdate]]); }
     }
     // Debug builds (the only ones with the log plugin) skip the launch check so development isn't nagged about releases.
     if (!tauri.log) setTimeout(() => checkForUpdates(false), 3000);

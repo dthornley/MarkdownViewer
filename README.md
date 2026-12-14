@@ -74,7 +74,7 @@ The Windows app is the same shell and does the same things, with these differenc
 - Windows does not let an app make itself the default, so **Make Default Markdown Viewer…** explains the two clicks needed and opens Settings › Default apps. The installer registers the app for `.md`, `.markdown`, `.mdown` and `.mkd`, so it is listed under **Open with**; where you have never chosen an app for one of those types, Windows opens it with Markdown Viewer from then on.
 - There are no window tabs (they are a macOS feature); each document has its own window.
 - Closing the last window exits the app, and that document is reopened on the next launch.
-- A document on a network share can only load images and follow links on that same share.
+- Network paths are only read from the share the open document is on: a document on your own disk cannot load images from, or link to, a network share. Open the file on the share directly instead.
 - Uninstalling leaves `mdview.cmd` behind; delete it from `%LOCALAPPDATA%\Microsoft\WindowsApps` if you installed the command.
 
 ### Building the app

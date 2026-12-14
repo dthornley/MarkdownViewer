@@ -76,7 +76,7 @@ fn save_session(app: &AppHandle) {
     // Windows builds each window on its own thread, so several can get here at once; without
     // the lock two writers could interleave and leave a file that no longer parses.
     static WRITING: Mutex<()> = Mutex::new(());
-    let _guard = WRITING.lock().unwrap();
+    let _guard = WRITING.lock().unwrap_or_else(|e| e.into_inner());
     let state = app.state::<AppState>();
     if state.quitting.load(Ordering::Relaxed) {
         return;
@@ -203,12 +203,20 @@ fn open_document(app: &AppHandle, path: PathBuf) {
     // The focused empty window if there is one. Asked outside the `docs` lock: off the main
     // thread `is_focused` waits for it, and the main thread may be waiting for `docs`.
     let empty = empties.iter().find(|l| windows[*l].is_focused().unwrap_or(false)).or(empties.first()).cloned();
+    // Claim the window now, so the next file of a batch does not pick it as well; if another
+    // thread claimed it since the lock was let go, this file gets a window of its own.
+    let empty = empty.filter(|label| {
+        let mut docs = state.docs.lock().unwrap();
+        let free = !docs.contains_key(label);
+        if free {
+            docs.insert(label.clone(), path.clone());
+        }
+        free
+    });
     match empty {
         Some(label) => {
             log::info!("open {path} in empty window {label}");
             state.pending.lock().unwrap().insert(label.clone(), path.clone());
-            // Claim the window now, so the next file of a batch does not pick it as well.
-            state.docs.lock().unwrap().insert(label.clone(), path.clone());
             bring_forward(&windows[&label]);
             let _ = app.emit_to(&label, "open-file", &path);
         }
@@ -290,6 +298,11 @@ fn menu_command(app: AppHandle, id: String) {
 /// Called whenever a window starts showing a document, so this also records it.
 #[tauri::command]
 fn watch_file(app: AppHandle, window: Window, state: State<'_, AppState>, path: String) -> Result<(), String> {
+    // Only drive-letter and plain network paths; see `is_drive_path`.
+    #[cfg(windows)]
+    if !is_drive_path(&path) && (unc_share(&path).is_none() || path.replace('/', "\\").starts_with(r"\\.\")) {
+        return Err(format!("not a file path: {path}"));
+    }
     let target = PathBuf::from(&path);
     let dir = target.parent().ok_or("file has no parent directory")?.to_path_buf();
     let name = target.file_name().ok_or("path has no file name")?.to_os_string();
@@ -326,6 +339,16 @@ async fn open_dialog(app: AppHandle) {
         if let Ok(p) = file.into_path() {
             open_document(&app, p);
         }
+    }
+}
+
+/// Called before an update is installed (and again with `false` if it fails). The Windows
+/// installer restarts the app with the arguments it was first launched with, which would
+/// otherwise reopen just that file; the marker makes the next launch restore the session too.
+#[tauri::command]
+fn note_update(app: AppHandle, pending: bool) {
+    if let Some(marker) = data_file(&app, "update-pending") {
+        let _ = if pending { std::fs::write(&marker, b"") } else { std::fs::remove_file(&marker) };
     }
 }
 
@@ -394,14 +417,36 @@ fn mime_for(path: &str) -> &'static str {
 
 /// `mdv://localhost/<absolute path>` serves any local file, so the page can fetch the
 /// document and resolve relative images and links against it with ordinary URL logic.
-/// For a Windows network or device path (`\\server\share\…`, `//server/share/…`, `\\?\…`),
-/// its `\\server\share\` prefix in lower case; `None` for an ordinary local path.
+/// For a Windows network or device path (`\\server\share\…`, `//server/share/…`, `\\?\UNC\server\share\…`,
+/// `\\.\…`), its `\\server\share\` prefix in lower case; `None` for anything else.
 #[cfg(any(windows, test))]
 fn unc_share(path: &str) -> Option<String> {
     let path = path.replace('/', "\\");
-    let mut parts = path.strip_prefix(r"\\")?.split('\\');
+    let rest = path.strip_prefix(r"\\")?;
+    // The verbatim spelling of a network path names the same share.
+    let rest = match rest.get(..6) {
+        Some(head) if head.eq_ignore_ascii_case(r"?\UNC\") => &rest[6..],
+        _ => rest,
+    };
+    let mut parts = rest.split('\\');
     let (server, share) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
     Some(format!(r"\\{server}\{share}\").to_lowercase())
+}
+
+/// `C:\…` or `C:/…`: the only kind of Windows path that is certain to stay on this machine's
+/// own drive letters. Everything else (network, device and NT-namespace paths such as
+/// `\??\UNC\server\…`) can make Windows sign in to a server.
+#[cfg(any(windows, test))]
+fn is_drive_path(path: &str) -> bool {
+    let b = path.as_bytes();
+    b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'/' || b[2] == b'\\')
+}
+
+/// Whether a window showing `doc` may read `path`: any drive-letter path, and otherwise only
+/// a network path on the share the document itself is on.
+#[cfg(any(windows, test))]
+fn may_read(path: &str, doc: Option<&str>) -> bool {
+    is_drive_path(path) || matches!((unc_share(path), doc.and_then(unc_share)), (Some(a), Some(b)) if a == b)
 }
 
 fn serve_local_file(app: &AppHandle, label: &str, request: Request<Vec<u8>>) -> Response<Vec<u8>> {
@@ -419,13 +464,13 @@ fn serve_local_file(app: &AppHandle, label: &str, request: Request<Vec<u8>>) -> 
     let builder = Response::builder().header("Access-Control-Allow-Origin", origin);
     // Reading a network path makes Windows sign in to that server, so a document could leak the
     // user's credentials by naming a server of its own (`![](http://mdv.localhost///evil/x/a.png)`).
-    // Network paths are therefore served only from the share the window's own document is on.
+    // Such paths are therefore served only from the share the window's own document is on.
     #[cfg(windows)]
-    if let Some(share) = unc_share(&path) {
-        let doc_share = app.state::<AppState>().docs.lock().unwrap().get(label).and_then(|d| unc_share(d));
-        if doc_share.as_deref() != Some(share.as_str()) {
-            log::warn!("mdv:// refused network path {path}");
-            return builder.status(403).header("Content-Type", "text/plain; charset=utf-8").body(b"network path refused".to_vec()).unwrap();
+    {
+        let doc = app.state::<AppState>().docs.lock().unwrap().get(label).cloned();
+        if !may_read(&path, doc.as_deref()) {
+            log::warn!("mdv:// refused {path}");
+            return builder.status(403).header("Content-Type", "text/plain; charset=utf-8").body(b"path refused".to_vec()).unwrap();
         }
     }
     #[cfg(not(windows))]
@@ -940,7 +985,7 @@ pub fn run() {
         .plugin(tauri_plugin_process::init())
         .manage(AppState::default())
         .register_uri_scheme_protocol("mdv", |ctx, request| serve_local_file(ctx.app_handle(), ctx.webview_label(), request))
-        .invoke_handler(tauri::generate_handler![take_pending_file, menu_command, watch_file, open_dialog, load_review, save_review])
+        .invoke_handler(tauri::generate_handler![take_pending_file, menu_command, note_update, watch_file, open_dialog, load_review, save_review])
         .on_window_event(|window, event| {
             let app = window.app_handle();
             let state = app.state::<AppState>();
@@ -990,13 +1035,13 @@ pub fn run() {
             build_menu(&handle)?;
             handle.on_menu_event(|app, ev| on_menu(app, &ev.id().0));
 
-            // Files named on the command line; otherwise the documents open when the app last quit.
-            let args: Vec<PathBuf> = std::env::args().skip(1).map(PathBuf::from).filter(|p| p.is_file()).collect();
-            let paths = if args.is_empty() {
-                read_json::<Vec<String>>(&handle, "session.json").into_iter().map(PathBuf::from).filter(|p| p.is_file()).collect()
-            } else {
-                args
-            };
+            // Files named on the command line; otherwise (or as well, straight after an update)
+            // the documents open when the app last quit.
+            let mut paths: Vec<PathBuf> = std::env::args().skip(1).map(PathBuf::from).filter(|p| p.is_file()).collect();
+            let after_update = data_file(&handle, "update-pending").is_some_and(|marker| std::fs::remove_file(marker).is_ok());
+            if paths.is_empty() || after_update {
+                paths.extend(read_json::<Vec<String>>(&handle, "session.json").into_iter().map(PathBuf::from).filter(|p| p.is_file()));
+            }
             if paths.is_empty() {
                 new_window(&handle, None);
             } else {
@@ -1069,12 +1114,36 @@ mod windows_cli_tests {
     #[test]
     fn unc_share_finds_network_and_device_paths() {
         assert_eq!(unc_share("C:/Users/me/a.md"), None);
-        assert_eq!(unc_share(r"C:\Users\me\a.md"), None);
+        assert_eq!(unc_share(r"\??\UNC\evil\s\a.png"), None);
         assert_eq!(unc_share("//Evil.example/s/a.png").as_deref(), Some(r"\\evil.example\s\"));
         assert_eq!(unc_share(r"\\Mac\Home\notes\a.md").as_deref(), Some(r"\\mac\home\"));
         assert_eq!(unc_share(r"\\mac\home\img\b.png"), unc_share("//Mac/Home/a.md"));
-        assert_ne!(unc_share(r"\\?\UNC\Mac\Home\a.md"), unc_share(r"\\Mac\Home\a.md"));
+        assert_eq!(unc_share(r"\\?\unc\Mac\Home\a.md"), unc_share(r"\\Mac\Home\a.md"));
         assert!(unc_share(r"\\.\pipe\x").is_some());
+    }
+
+    #[test]
+    fn may_read_keeps_a_document_to_its_own_share() {
+        let local = Some(r"C:\Users\me\notes\a.md");
+        let shared = Some(r"\\Mac\Home\notes\a.md");
+        for doc in [None, local, shared] {
+            assert!(may_read("C:/Users/me/img/b.png", doc));
+            assert!(may_read(r"d:\x.png", doc));
+            // Another server, however it is spelled.
+            assert!(!may_read("//evil.example/s/a.png", doc));
+            assert!(!may_read(r"\\evil\s\a.png", doc));
+            assert!(!may_read(r"\\?\UNC\evil\s\a.png", doc));
+            assert!(!may_read(r"\??\UNC\evil\s\a.png", doc));
+            assert!(!may_read("/??/UNC/evil/s/a.png", doc));
+            assert!(!may_read(r"\\.\pipe\x", doc));
+            assert!(!may_read(r"\Windows\win.ini", doc));
+            assert!(!may_read("C:", doc));
+            assert!(!may_read("", doc));
+        }
+        assert!(may_read("//mac/home/img/b.png", shared));
+        assert!(may_read(r"\\?\UNC\Mac\Home\img\b.png", shared));
+        assert!(!may_read("//mac/other/b.png", shared));
+        assert!(!may_read("//mac/home/img/b.png", local));
     }
 
     #[test]
