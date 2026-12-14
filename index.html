@@ -16,6 +16,7 @@
     --rv: rgba(255, 196, 0, .32); --rv-active: rgba(255, 140, 0, .6); --rv-w: 320px;
   }
   [data-theme="dark"] {
+    color-scheme: dark; /* dark scrollbars and form controls where they are not overlays (Windows) */
     --bg: #0d1117; --fg: #e6edf3; --muted: #8d96a0; --border: #30363d;
     --code-bg: #161b22; --link: #4493f8; --accent: #4493f8; --quote: #8d96a0;
     --toolbar-bg: #161b22; --mark: #5a4a00;
@@ -51,7 +52,9 @@
   #toc {
     width: var(--sidebar-w); flex: none; border-right: 1px solid var(--border);
     overflow: auto; padding: 16px 12px; font-size: 13px; position: sticky; top: 49px;
-    height: calc(100vh - 49px);
+    /* max-height: the toolbar is taller than 49px where fonts differ (Windows) or its buttons wrap, and
+       the excess would otherwise overflow the page and give it a second scrollbar. */
+    height: calc(100vh - 49px); max-height: 100%;
   }
   #toc.hidden { display: none; }
   #toc a { display: block; color: var(--muted); text-decoration: none; padding: 3px 6px; border-radius: 4px;
@@ -156,7 +159,7 @@
   #comment-btn { position: fixed; z-index: 15; display: none; font-size: 12px; padding: 3px 10px; background: var(--toolbar-bg); box-shadow: 0 2px 8px rgba(0,0,0,.25); }
   #review {
     width: var(--rv-w); flex: none; border-left: 1px solid var(--border); overflow: auto; font-size: 13px;
-    position: sticky; top: 49px; height: calc(100vh - 49px); display: none; flex-direction: column;
+    position: sticky; top: 49px; height: calc(100vh - 49px); max-height: 100%; display: none; flex-direction: column;
   }
   body.reviewing #review { display: flex; }
   #review header { position: sticky; top: 0; z-index: 1; background: var(--bg); border-bottom: 1px solid var(--border); padding: 8px 12px; }
@@ -219,7 +222,7 @@
     <article>
       <div id="drop">
         <h2>Drop a Markdown file here</h2>
-        <p>or use <strong>Open…</strong> above, or paste Markdown with <kbd>⌘V</kbd> / <kbd>Ctrl+V</kbd>.</p>
+        <p>or use <strong>Open…</strong> above, or paste Markdown with <kbd class="mac-only">⌘V</kbd><span class="mac-only"> / </span><kbd>Ctrl+V</kbd>.</p>
         <p style="font-size:13px">Supports GitHub-flavored Markdown, tables, task lists, footnotes, syntax highlighting, Mermaid diagrams, and LaTeX math.</p>
       </div>
       <div id="out" class="md"></div>
@@ -251,6 +254,12 @@
   // docKey: identifies the document for its review comments (its URL, or the file name when opened without one).
   const state = { fileName: null, handle: null, baseUrl: null, source: '', fileParam: null, docKey: null };
   let mermaidGen = 0;
+  // Shortcut hints are written for the Mac; everywhere else the modifier is Ctrl.
+  const isMac = /Mac|iPhone|iPad/.test(navigator.platform);
+  if (!isMac) {
+    for (const el of document.querySelectorAll('[title*="⌘"]')) el.title = el.title.replaceAll('⌘', 'Ctrl+');
+    for (const el of document.querySelectorAll('.mac-only')) el.remove();
+  }
 
   // ---------- Theme ----------
   const prefersDark = matchMedia('(prefers-color-scheme: dark)').matches;
@@ -1021,7 +1030,7 @@
       };
       const keys = (e) => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) { e.preventDefault(); save(); } else if (e.key === 'Escape') { e.preventDefault(); cancel(); } };
       text.addEventListener('keydown', keys); sugg.addEventListener('keydown', keys);
-      card.append(text, c.quote ? sugg : null, el('div', { class: 'rv-meta' }, el('span', {}, '⌘↩ saves, Esc cancels'), el('button', { onclick: save }, 'Save'), el('button', { onclick: cancel }, 'Cancel')));
+      card.append(text, c.quote ? sugg : null, el('div', { class: 'rv-meta' }, el('span', {}, `${isMac ? '⌘↩' : 'Ctrl+Enter'} saves, Esc cancels`), el('button', { onclick: save }, 'Save'), el('button', { onclick: cancel }, 'Cancel')));
       setTimeout(() => text.focus(), 0);
       return card;
     }
@@ -1112,7 +1121,8 @@
     const isWin = navigator.platform.startsWith('Win');
     const MDV = isWin ? 'http://mdv.localhost/' : 'mdv://localhost';
     const toUrl = (abs) => MDV + abs.replace(/\\/g, '/').split('/').map(encodeURIComponent).join('/');
-    const fromUrl = (u) => { const p = decodeURIComponent(new URL(u).pathname); return isWin ? p.replace(/^\//, '') : p; };
+    // On Windows paths keep their backslashes, so a path that went through a URL still equals the one Rust knows the document by.
+    const fromUrl = (u) => { const p = decodeURIComponent(new URL(u).pathname); return isWin ? p.replace(/^\//, '').replace(/\//g, '\\') : p; };
     tauriDocPath = () => state.baseUrl?.startsWith(MDV) ? fromUrl(state.baseUrl) : null; tauriInvoke = invoke;
     let lastOpen = { path: null, at: 0 }, changeTimer = null;
     // Back/forward history for this window: every document shown here, with where it was scrolled to.
@@ -1146,7 +1156,7 @@
       const a = e.target.closest('a[href]');
       if (!a || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
       let href = a.href;
-      if (/^file:/i.test(href)) href = toUrl(decodeURIComponent(new URL(href).pathname)) + new URL(href).hash;
+      if (/^file:/i.test(href)) href = toUrl(decodeURIComponent(new URL(href).pathname).replace(isWin ? /^\/(?=[a-z]:)/i : /^$/, '')) + new URL(href).hash;
       if (href.startsWith(MDV)) {
         e.preventDefault();
         const u = new URL(href), abs = fromUrl(href), current = state.baseUrl && fromUrl(state.baseUrl);
@@ -1184,6 +1194,23 @@
       else if (id === 'zoom-in') setZoom(zoom + 0.1); else if (id === 'zoom-out') setZoom(zoom - 0.1); else if (id === 'zoom-reset') setZoom(1);
     });
     invoke('take_pending_file').then(p => { if (p) openPath(p); });
+    // Off the Mac the native menu's shortcuts never fire while the webview has the keyboard focus,
+    // and WebView2 acts on some of them itself (Ctrl+R and F5 reload the page). So handle them here
+    // and route each through the same code as a click on its menu item. Find (Ctrl+F, Ctrl+G) is
+    // handled above for every platform.
+    if (!isMac) {
+      const plain = { n: 'new', o: 'open', r: 'reload', p: 'print', q: 'quit', '[': 'back', ']': 'forward', '=': 'zoom-in', '+': 'zoom-in', '-': 'zoom-out', '0': 'zoom-reset' };
+      const shifted = { t: 'toc', d: 'theme', w: 'fit-tables', r: 'review', m: 'comment', '+': 'zoom-in' };
+      addEventListener('keydown', (e) => {
+        const key = e.key.toLowerCase();
+        let id = null;
+        if (e.ctrlKey && !e.altKey && !e.metaKey) id = (e.shiftKey ? shifted : plain)[key];
+        else if (!e.ctrlKey && !e.altKey && !e.metaKey && !e.shiftKey) id = { f5: 'reload', f11: 'fullscreen' }[key];
+        if (!id) return;
+        e.preventDefault(); e.stopImmediatePropagation();
+        if (!e.repeat) invoke('menu_command', { id });
+      }, true);
+    }
 
     // Updates: GitHub Releases publishes latest.json (see scripts/release.sh); the updater plugin
     // verifies the archive signature against the public key in tauri.conf.json before installing.

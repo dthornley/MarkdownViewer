@@ -4,7 +4,10 @@
 // its own window (macOS can show those as tabs); the page reads its document through
 // the `mdv://` protocol below (so relative images and links resolve exactly like they
 // do over HTTP), gets change notifications from a notify watcher, and receives files
-// opened from Finder, the command line, the Open Recent menu or the last session.
+// opened from Finder or Explorer, the command line, the Open Recent menu or the last session.
+//
+// macOS hands files to the running app through `RunEvent::Opened`. Windows starts a new
+// process per file instead, so there the single-instance plugin passes its arguments on.
 
 use std::{
     collections::HashMap,
@@ -18,7 +21,7 @@ use std::{
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use tauri::{
     http::{Request, Response},
-    menu::{CheckMenuItemBuilder, MenuBuilder, MenuItemBuilder, SubmenuBuilder},
+    menu::{MenuBuilder, MenuItemBuilder, SubmenuBuilder},
     AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder, Window,
 };
 
@@ -113,35 +116,45 @@ fn new_window(app: &AppHandle, path: Option<String>) {
         state.pending.lock().unwrap().insert(label.clone(), p.clone());
         state.docs.lock().unwrap().insert(label.clone(), p.clone());
     }
-    let offset = 40.0 + 28.0 * ((n % 8) as f64);
-    let builder = WebviewWindowBuilder::new(app, &label, WebviewUrl::App("index.html".into()))
-        .title("Markdown Viewer")
-        .inner_size(1100.0, 800.0)
-        .min_inner_size(480.0, 320.0)
-        .position(offset, offset)
-        .visible(false);
-    #[cfg(target_os = "macos")]
-    let builder = builder.tabbing_identifier("com.thornley.markdownviewer.document");
-    match builder.build() {
-        Ok(window) => {
-            let tabs = state.tabs.load(Ordering::Relaxed);
-            let w = window.clone();
-            // Tabbing mode must be set before the window is first shown for AppKit to group it.
-            let _ = window.run_on_main_thread(move || {
-                #[cfg(target_os = "macos")]
-                apply_tabbing(&w, tabs);
-                #[cfg(not(target_os = "macos"))]
-                let _ = tabs;
-                let _ = w.show();
-                let _ = w.set_focus();
-            });
-            log::info!("window {label}: {}", path.as_deref().unwrap_or("(empty)"));
-            if path.is_some() {
-                save_session(app);
+    let app = app.clone();
+    let build = move || {
+        let state = app.state::<AppState>();
+        let offset = 40.0 + 28.0 * ((n % 8) as f64);
+        let builder = WebviewWindowBuilder::new(&app, &label, WebviewUrl::App("index.html".into()))
+            .title("Markdown Viewer")
+            .inner_size(1100.0, 800.0)
+            .min_inner_size(480.0, 320.0)
+            .position(offset, offset)
+            .visible(false);
+        #[cfg(target_os = "macos")]
+        let builder = builder.tabbing_identifier("com.thornley.markdownviewer.document");
+        match builder.build() {
+            Ok(window) => {
+                let tabs = state.tabs.load(Ordering::Relaxed);
+                let w = window.clone();
+                // Tabbing mode must be set before the window is first shown for AppKit to group it.
+                let _ = window.run_on_main_thread(move || {
+                    #[cfg(target_os = "macos")]
+                    apply_tabbing(&w, tabs);
+                    #[cfg(not(target_os = "macos"))]
+                    let _ = tabs;
+                    let _ = w.show();
+                    let _ = w.set_focus();
+                });
+                log::info!("window {label}: {}", path.as_deref().unwrap_or("(empty)"));
+                if path.is_some() {
+                    save_session(&app);
+                }
             }
+            Err(e) => log::error!("could not create window: {e}"),
         }
-        Err(e) => log::error!("could not create window: {e}"),
-    }
+    };
+    // On Windows, building a window on the main thread from an event handler (a menu click, say)
+    // deadlocks: WebView2 needs the event loop running to finish creating it.
+    #[cfg(windows)]
+    std::thread::spawn(build);
+    #[cfg(not(windows))]
+    build();
 }
 
 fn set_tabs(app: &AppHandle, tabs: bool) {
@@ -156,7 +169,8 @@ fn set_tabs(app: &AppHandle, tabs: bool) {
 
 /// Show `path`: focus the window already showing it, reuse an empty window, or open a new one.
 fn open_document(app: &AppHandle, path: PathBuf) {
-    let path = path.canonicalize().unwrap_or(path);
+    // dunce: on Windows a plain canonicalize() yields \\?\C:\… paths, which read badly in menus and URLs.
+    let path = dunce::canonicalize(&path).unwrap_or(path);
     if !path.is_file() {
         log::warn!("not a file: {}", path.display());
         return;
@@ -172,19 +186,47 @@ fn open_document(app: &AppHandle, path: PathBuf) {
         (existing, empties.first().map(|l| (*l).clone()))
     };
     if let Some(label) = existing {
+        // No window yet means it is still being created (see `new_window`); it will show the file.
         if let Some(w) = windows.get(&label) {
-            let _ = w.set_focus();
-            return;
+            bring_forward(w);
         }
+        return;
     }
     match empty {
         Some(label) => {
             log::info!("open {path} in empty window {label}");
             state.pending.lock().unwrap().insert(label.clone(), path.clone());
-            let _ = windows[&label].set_focus();
+            bring_forward(&windows[&label]);
             let _ = app.emit_to(&label, "open-file", &path);
         }
         None => new_window(app, Some(path)),
+    }
+}
+
+fn bring_forward(window: &WebviewWindow) {
+    // Windows leaves a minimized window on the taskbar when it is only given focus.
+    #[cfg(not(target_os = "macos"))]
+    let _ = window.unminimize();
+    let _ = window.set_focus();
+}
+
+/// A second launch (double-click in Explorer, `mdview`, Open with) while the app is running:
+/// open its files here, or with none just come to the front.
+#[cfg(windows)]
+fn on_second_instance(app: &AppHandle, args: Vec<String>, cwd: String) {
+    let files: Vec<PathBuf> = args.iter().skip(1)
+        .map(|a| Path::new(&cwd).join(a)) // join keeps an absolute argument as it is
+        .filter(|p| p.is_file())
+        .collect();
+    log::info!("second instance: {files:?}");
+    if files.is_empty() {
+        match focused_window(app).or_else(|| app.webview_windows().into_values().next()) {
+            Some(w) => bring_forward(&w),
+            None => new_window(app, None),
+        }
+    }
+    for p in files {
+        open_document(app, p);
     }
 }
 
@@ -195,9 +237,24 @@ fn focused_window(app: &AppHandle) -> Option<WebviewWindow> {
 
 // ---------- commands ----------
 
+/// The file this window's page should show: one handed to it before the page was ready, else
+/// the document the window already had, so that a page that reloads gets its document back.
 #[tauri::command]
 fn take_pending_file(window: Window, state: State<'_, AppState>) -> Option<String> {
-    state.pending.lock().unwrap().remove(window.label())
+    let pending = state.pending.lock().unwrap().remove(window.label());
+    pending.or_else(|| state.docs.lock().unwrap().get(window.label()).cloned())
+}
+
+/// A menu shortcut the page caught (see the keydown handler in index.html): act as if the
+/// item had been clicked. Only plain item ids, not the `recent:<path>` entries.
+#[tauri::command]
+fn menu_command(app: AppHandle, id: String) {
+    if !id.contains(':') {
+        // On the main thread, like a real menu event: creating a window from a command's own
+        // thread deadlocks on Windows.
+        let handle = app.clone();
+        let _ = app.run_on_main_thread(move || on_menu(&handle, &id));
+    }
 }
 
 /// Watch `path` (via its parent directory, so editors that save by rename are seen too)
@@ -313,8 +370,9 @@ fn serve_local_file(request: Request<Vec<u8>>) -> Response<Vec<u8>> {
     let path = percent_encoding::percent_decode_str(request.uri().path())
         .decode_utf8_lossy()
         .into_owned();
+    // /C:/Users/… -> C:/Users/…; only the one slash, so //server/share paths stay intact.
     #[cfg(windows)]
-    let path = path.trim_start_matches('/').to_string();
+    let path = path.strip_prefix('/').unwrap_or(&path).to_string();
     // Only the viewer's own webview origin may read these responses.
     #[cfg(not(windows))]
     let origin = "tauri://localhost";
@@ -560,6 +618,80 @@ fn install_cli() -> Result<String, String> {
     Ok(msg)
 }
 
+// ---------- default app for Markdown (Windows) ----------
+
+/// Windows does not let an app make itself the default (the per-user choice is protected),
+/// so explain where the setting is and open it. The installer has already registered the app
+/// for the Markdown extensions, which is what makes it appear in that list and in Open with.
+#[cfg(windows)]
+fn prompt_default_app(app: &AppHandle) {
+    use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
+    use tauri_plugin_opener::OpenerExt;
+    let handle = app.clone();
+    app.dialog()
+        .message("Windows asks you to choose default apps yourself.\n\nIn Settings, under Default apps, type .md into \"Set a default for a file type or link type\" and choose Markdown Viewer. Do the same for .markdown if you use it.\n\nOr right-click any .md file in Explorer, choose Open with \u{203a} Choose another app, pick Markdown Viewer and then Always.")
+        .title("Default Markdown Viewer")
+        .kind(MessageDialogKind::Info)
+        .buttons(MessageDialogButtons::OkCancelCustom("Open Settings".into(), "Cancel".into()))
+        .show(move |open| {
+            if open {
+                if let Err(e) = handle.opener().open_url("ms-settings:defaultapps", None::<&str>) {
+                    log::warn!("could not open Settings: {e}");
+                }
+            }
+        });
+}
+
+// ---------- command line tool (Windows) ----------
+
+/// The `mdview.cmd` batch file the app installs; `__EXE__` becomes the path of this executable.
+#[cfg(any(windows, test))]
+const CMD_TEMPLATE: &str = include_str!("../cli/mdview.cmd");
+
+/// The batch file for an app installed at `exe`, with the CRLF line endings cmd.exe expects.
+#[cfg(any(windows, test))]
+fn cmd_script(exe: &str) -> String {
+    // A percent sign in the path would otherwise start a variable reference.
+    CMD_TEMPLATE.replace("\r\n", "\n").replace("__EXE__", &exe.replace('%', "%%")).replace('\n', "\r\n")
+}
+
+#[cfg(windows)]
+static CLI_INSTALLING: AtomicBool = AtomicBool::new(false);
+
+/// Write `mdview.cmd` into `%LOCALAPPDATA%\Microsoft\WindowsApps`: Windows 10 and later put
+/// that directory on every user's PATH and the user can write to it, so no elevation is needed.
+#[cfg(windows)]
+fn install_cli() -> Result<String, String> {
+    let exe = std::env::current_exe().map_err(|e| format!("could not locate the app: {e}"))?;
+    let exe = dunce::simplified(&exe).to_string_lossy().into_owned();
+    if exe.contains('"') || exe.contains('\n') {
+        return Err(format!("the app's path cannot be written into a batch file: {exe}"));
+    }
+    let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).ok_or("LOCALAPPDATA is not set")?;
+    let windows_apps = local.join("Microsoft").join("WindowsApps");
+    let dir = if windows_apps.is_dir() { windows_apps } else { local.join("Programs").join("mdview") };
+    std::fs::create_dir_all(&dir).map_err(|e| format!("could not create {}: {e}", dir.display()))?;
+    let target = dir.join("mdview.cmd");
+    std::fs::write(&target, cmd_script(&exe)).map_err(|e| format!("could not write {}: {e}", target.display()))?;
+    log::info!("installed {}", target.display());
+
+    // Windows compares paths without regard to case or a trailing separator.
+    let key = |p: &Path| p.to_string_lossy().trim_end_matches(['\\', '/']).to_lowercase();
+    let on_path: Vec<PathBuf> = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).collect();
+    let mut msg = format!("The mdview command is installed in {}.\n\nIn a new terminal window, mdview README.md opens the file here, and mdview --help lists the options.", dir.display());
+    if !on_path.iter().any(|p| key(p) == key(&dir)) {
+        msg.push_str(&format!("\n\n{} is not on your PATH yet; add it under Settings \u{203a} System \u{203a} About \u{203a} Advanced system settings \u{203a} Environment Variables to use mdview by name.", dir.display()));
+    } else if let Some(other) = on_path.iter()
+        .take_while(|p| key(p) != key(&dir))
+        .flat_map(|p| ["mdview.com", "mdview.exe", "mdview.bat", "mdview.cmd", "mdview.ps1"].map(|n| p.join(n)))
+        .find(|p| p.is_file())
+    {
+        // Something earlier on PATH (an npm link, say) will still win.
+        msg.push_str(&format!("\n\nNote: {} comes first on your PATH and will be used instead; remove it to use this one.", other.display()));
+    }
+    Ok(msg)
+}
+
 // ---------- menu ----------
 
 fn build_menu(app: &AppHandle) -> tauri::Result<()> {
@@ -579,14 +711,18 @@ fn build_menu(app: &AppHandle) -> tauri::Result<()> {
     let update = MenuItemBuilder::with_id("update", "Check for Updates…").build(app)?;
     #[cfg(target_os = "macos")]
     let default_app = MenuItemBuilder::with_id("default-app", "Make Default Markdown Viewer").build(app)?;
-    #[cfg(target_os = "macos")]
+    #[cfg(windows)]
+    let default_app = MenuItemBuilder::with_id("default-app", "Make Default Markdown Viewer…").build(app)?;
+    #[cfg(any(target_os = "macos", windows))]
     let install_cli_item = MenuItemBuilder::with_id("install-cli", "Install Command Line Tool…").build(app)?;
     let back = MenuItemBuilder::with_id("back", "Back").accelerator("CmdOrCtrl+[").build(app)?;
     let forward = MenuItemBuilder::with_id("forward", "Forward").accelerator("CmdOrCtrl+]").build(app)?;
     let zoom_in = MenuItemBuilder::with_id("zoom-in", "Zoom In").accelerator("CmdOrCtrl+=").build(app)?;
     let zoom_out = MenuItemBuilder::with_id("zoom-out", "Zoom Out").accelerator("CmdOrCtrl+-").build(app)?;
     let zoom_reset = MenuItemBuilder::with_id("zoom-reset", "Actual Size").accelerator("CmdOrCtrl+0").build(app)?;
-    let tabs = CheckMenuItemBuilder::with_id("tabs", "Open Documents in Tabs")
+    // Window tabs are an AppKit feature; elsewhere every document has its own window.
+    #[cfg(target_os = "macos")]
+    let tabs = tauri::menu::CheckMenuItemBuilder::with_id("tabs", "Open Documents in Tabs")
         .checked(state.tabs.load(Ordering::Relaxed))
         .build(app)?;
 
@@ -603,29 +739,55 @@ fn build_menu(app: &AppHandle) -> tauri::Result<()> {
     let recent_menu = recent_menu.item(&clear).build()?;
 
     let file = SubmenuBuilder::new(app, "File")
-        .item(&new_win).item(&open).item(&recent_menu).item(&reload).separator().item(&print).separator().close_window()
-        .build()?;
-    let edit = SubmenuBuilder::new(app, "Edit")
-        .undo().redo().separator().cut().copy().paste().select_all().separator().item(&find).item(&find_next).item(&find_prev)
-        .build()?;
-    let view = SubmenuBuilder::new(app, "View")
-        .item(&back).item(&forward).separator().item(&toc).item(&theme).item(&fit_tables).separator().item(&review).item(&comment).separator().item(&zoom_in).item(&zoom_out).item(&zoom_reset).separator().item(&tabs).separator().fullscreen();
+        .item(&new_win).item(&open).item(&recent_menu).item(&reload).separator().item(&print).separator().close_window();
+    // The Mac has Quit in the application menu; a custom item here so that it goes through
+    // `AppHandle::exit` and the open documents are remembered (see `ExitRequested` below).
     #[cfg(not(target_os = "macos"))]
-    let view = view.separator().item(&update);
+    let file = file.item(&MenuItemBuilder::with_id("quit", "Exit").accelerator("CmdOrCtrl+Q").build(app)?);
+    let file = file.build()?;
+    let edit = SubmenuBuilder::new(app, "Edit");
+    // Undo and Redo only exist as native menu items on the Mac; the webview handles Ctrl+Z itself.
+    #[cfg(target_os = "macos")]
+    let edit = edit.undo().redo().separator();
+    let edit = edit.cut().copy().paste().select_all().separator().item(&find).item(&find_next).item(&find_prev).build()?;
+    let view = SubmenuBuilder::new(app, "View")
+        .item(&back).item(&forward).separator().item(&toc).item(&theme).item(&fit_tables).separator().item(&review).item(&comment).separator().item(&zoom_in).item(&zoom_out).item(&zoom_reset).separator();
+    #[cfg(target_os = "macos")]
+    let view = view.item(&tabs).separator().fullscreen();
+    #[cfg(not(target_os = "macos"))]
+    let view = view.item(&MenuItemBuilder::with_id("fullscreen", "Full Screen").accelerator("F11").build(app)?);
     let view = view.build()?;
+    #[cfg(target_os = "macos")]
     let window = SubmenuBuilder::new(app, "Window").minimize().maximize().separator().build()?;
+    #[cfg(not(target_os = "macos"))]
+    let window = SubmenuBuilder::new(app, "Window").minimize().maximize().build()?;
     #[cfg(target_os = "macos")]
     window.set_as_windows_menu_for_nsapp()?; // AppKit adds the window list and tab commands here
+    // What the Mac keeps in its application menu goes under Help elsewhere.
+    #[cfg(not(target_os = "macos"))]
+    let help = {
+        let about = tauri::menu::AboutMetadataBuilder::new()
+            .name(Some("Markdown Viewer"))
+            .version(Some(app.package_info().version.to_string()))
+            .comments(Some(app.package_info().description))
+            .build();
+        let help = SubmenuBuilder::new(app, "Help").item(&update);
+        #[cfg(windows)]
+        let help = help.item(&default_app).item(&install_cli_item);
+        help.separator().about(Some(about)).build()?
+    };
 
-    let mut menu = MenuBuilder::new(app);
+    let menu = MenuBuilder::new(app);
     #[cfg(target_os = "macos")]
-    {
-        let app_menu = SubmenuBuilder::new(app, "Markdown Viewer")
+    let menu = menu.item(
+        &SubmenuBuilder::new(app, "Markdown Viewer")
             .about(None).item(&update).item(&default_app).item(&install_cli_item).separator().services().separator().hide().hide_others().show_all().separator().quit()
-            .build()?;
-        menu = menu.item(&app_menu);
-    }
-    let menu = menu.item(&file).item(&edit).item(&view).item(&window).build()?;
+            .build()?,
+    );
+    let menu = menu.item(&file).item(&edit).item(&view).item(&window);
+    #[cfg(not(target_os = "macos"))]
+    let menu = menu.item(&help);
+    let menu = menu.build()?;
     app.set_menu(menu)?;
     Ok(())
 }
@@ -650,7 +812,17 @@ fn on_menu(app: &AppHandle, id: &str) {
                 app.dialog().message(text).title("Default Markdown Viewer").kind(kind).show(|_| {});
             });
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(windows)]
+        "default-app" => prompt_default_app(app),
+        #[cfg(not(target_os = "macos"))]
+        "quit" => app.exit(0),
+        #[cfg(not(target_os = "macos"))]
+        "fullscreen" => {
+            if let Some(w) = focused_window(app) {
+                let _ = w.set_fullscreen(!w.is_fullscreen().unwrap_or(false));
+            }
+        }
+        #[cfg(any(target_os = "macos", windows))]
         "install-cli" => {
             use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
             if CLI_INSTALLING.swap(true, Ordering::SeqCst) {
@@ -693,14 +865,18 @@ fn on_menu(app: &AppHandle, id: &str) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let app = tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    // Must be the first plugin: a second launch exits here, before anything else starts.
+    #[cfg(windows)]
+    let builder = builder.plugin(tauri_plugin_single_instance::init(|app, args, cwd| on_second_instance(app, args, cwd)));
+    let app = builder
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
         .manage(AppState::default())
         .register_uri_scheme_protocol("mdv", |_ctx, request| serve_local_file(request))
-        .invoke_handler(tauri::generate_handler![take_pending_file, watch_file, open_dialog, load_review, save_review])
+        .invoke_handler(tauri::generate_handler![take_pending_file, menu_command, watch_file, open_dialog, load_review, save_review])
         .on_window_event(|window, event| {
             let app = window.app_handle();
             let state = app.state::<AppState>();
@@ -708,6 +884,14 @@ pub fn run() {
                 // The user closed this window: forget its document (the session must not reopen it).
                 tauri::WindowEvent::CloseRequested { .. } => {
                     log::info!("{} closed", window.label());
+                    // Off the Mac, closing the last window quits the app, so its document is
+                    // what the next launch should bring back.
+                    #[cfg(not(target_os = "macos"))]
+                    if app.webview_windows().len() <= 1 {
+                        save_session(app);
+                        state.quitting.store(true, Ordering::Relaxed);
+                        return;
+                    }
                     state.docs.lock().unwrap().remove(window.label());
                     save_session(app);
                 }
@@ -791,6 +975,23 @@ pub fn run() {
         }
         _ => {}
     });
+}
+
+#[cfg(test)]
+mod windows_cli_tests {
+    use super::*;
+
+    #[test]
+    fn cmd_script_names_the_app_and_uses_crlf() {
+        let script = cmd_script(r"C:\Users\50% off\Markdown Viewer\markdown-viewer.exe");
+        assert!(script.contains("set \"APP=C:\\Users\\50%% off\\Markdown Viewer\\markdown-viewer.exe\"\r\n"), "{script}");
+        assert!(!script.contains("__EXE__"));
+        assert!(script.starts_with("@echo off\r\n"));
+        assert!(!script.replace("\r\n", "").contains(['\r', '\n']), "mixed line endings");
+        for label in [":check", ":run", ":usage"] {
+            assert!(script.contains(&format!("\r\n{label}\r\n")), "{label}");
+        }
+    }
 }
 
 #[cfg(all(test, target_os = "macos"))]

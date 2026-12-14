@@ -1,6 +1,6 @@
 # Markdown Viewer
 
-A simple, friendly viewer for Markdown files. One HTML file, no build step. Install the macOS app and double-click any `.md` file or open it from the terminal with the `mdview` command, or serve the page to a browser straight from this checkout.
+A simple, friendly viewer for Markdown files. One HTML file, no build step. Install the macOS or Windows app and double-click any `.md` file or open it from the terminal with the `mdview` command, or serve the page to a browser straight from this checkout.
 
 ## Features
 
@@ -15,7 +15,7 @@ A simple, friendly viewer for Markdown files. One HTML file, no build step. Inst
 - Review mode: select text and leave comments, with optional suggested replacements, in a sidebar; comments are saved next to the file and can be copied out as Markdown
 - Light and dark themes, print / save as PDF
 - Works fully offline: all rendering libraries are bundled
-- macOS app (Tauri): opens `.md` files from Finder, drag and drop onto the window, live reload, one window per document (or tabs), Open Recent, and the open documents come back on relaunch
+- macOS and Windows app (Tauri): opens `.md` files from Finder or Explorer, drag and drop onto the window, live reload, one window per document (or tabs, on macOS), Open Recent, and the open documents come back on relaunch
 - Drag and drop, file picker, or paste Markdown straight into the page
 - `mdview` command, installed from the app's menu, to open files from the terminal
 - Live reload when served to a browser with `bin/mdview.js` (server-sent events, keeps your scroll position)
@@ -33,6 +33,8 @@ mdview README.md notes/todo.md
 
 opens the files in the app, which reloads them whenever they change on disk. `mdview --help` lists the options. The command is a small shell script; the app puts it in `/usr/local/bin` (asking for an administrator password), or, when that is not on your shell's PATH, in Homebrew's bin directory, `~/.local/bin` or `~/bin`. Choosing the menu item again rewrites it, so it is safe to repeat after an update.
 
+On Windows the menu item is **Help › Install Command Line Tool…**. It writes `mdview.cmd` into `%LOCALAPPDATA%\Microsoft\WindowsApps`, which is already on every user's PATH, so no administrator rights are needed.
+
 ### In a browser, from this checkout
 
 ```sh
@@ -45,7 +47,7 @@ This starts a tiny local server, opens your browser, and reloads the page the mo
 
 Open `index.html` directly in a browser and drop a `.md` file onto it, use **Open…**, or paste Markdown. In Chrome and Edge the **Reload** button re-reads the file from disk.
 
-## Desktop app (macOS)
+## Desktop app
 
 The same page, wrapped in a small [Tauri](https://tauri.app) shell (`src-tauri/`). It registers as a viewer for `.md`, `.markdown`, `.mdown` and `.mkd`, so files open from Finder, from the Dock icon, by drag and drop onto the window, with **File › Open…** (⌘O), or from the terminal:
 
@@ -61,6 +63,17 @@ Each document opens in its own window; **File › New Window** (⌘N) gives an e
 The app registers as a viewer for `.md`, `.markdown`, `.mdown` and `.mkd`, so it appears in Finder's Open With menu. To make double-click open files here, choose **Markdown Viewer › Make Default Markdown Viewer** once (the same as Get Info › Open with › Change All). It only claims types that are purely Markdown: an editor such as Ulysses or iA Writer may map `.mdown` to its own type that also covers `.txt` or `.text`, and those are left alone so plain text files keep their current app.
 
 **Download:** the latest `.dmg` is on the [Releases page](https://github.com/dthornley/MarkdownViewer/releases) (Apple Silicon). The app checks for a newer release a few seconds after launch and offers to install it; **Markdown Viewer › Check for Updates…** does the same on demand.
+
+### Windows
+
+The Windows app is the same shell and does the same things, with these differences:
+
+- Install it with `Markdown-Viewer-<version>-x64-setup.exe` (or `-arm64-` for Windows on ARM) from the [Releases page](https://github.com/dthornley/MarkdownViewer/releases). It installs for the current user without administrator rights. The installer is not code signed, so SmartScreen warns on first run: choose **More info**, then **Run anyway**.
+- Shortcuts use `Ctrl` where the Mac uses `⌘`. **Full Screen** is `F11` and **Exit** is `Ctrl+Q`.
+- What the Mac keeps in its application menu is under **Help**: Check for Updates, Make Default Markdown Viewer, Install Command Line Tool and About.
+- Windows does not let an app make itself the default, so **Make Default Markdown Viewer…** explains the two clicks needed and opens Settings › Default apps. The app is already listed under **Open with** for `.md`, `.markdown`, `.mdown` and `.mkd`.
+- There are no window tabs (they are a macOS feature); each document has its own window.
+- Closing the last window exits the app, and that document is reopened on the next launch.
 
 ### Building the app
 
@@ -92,6 +105,19 @@ Verify a build with `codesign --verify --deep --strict "release/Markdown Viewer.
 `spctl --assess --type execute "release/Markdown Viewer.app"` (expect `Notarized Developer ID`)
 and `xcrun stapler validate release/*.dmg`.
 
+### Building the Windows app
+
+The Windows installers are cross-compiled on the Mac with [cargo-xwin](https://github.com/rust-cross/cargo-xwin):
+
+```sh
+brew install llvm lld nsis
+rustup target add x86_64-pc-windows-msvc aarch64-pc-windows-msvc
+cargo install --locked cargo-xwin
+npm run dist:windows      # x64 and ARM64 installers in release/ (or: npm run dist:windows -- x64)
+```
+
+The first build downloads the Microsoft C runtime and Windows SDK, which means accepting [their licence](https://go.microsoft.com/fwlink/?LinkId=2086102). Tauri treats cross-compilation as experimental, so try an installer on a real Windows machine or VM before publishing it. On Windows itself, `npm install` and `npx tauri build --bundles nsis` build it natively (Rust, the MSVC build tools and Node required).
+
 ### Publishing a release
 
 Releases are built locally and uploaded to GitHub Releases; there is no CI build.
@@ -105,6 +131,10 @@ npm run release            # same, using the version already in package.json
 app as `Markdown-Viewer-<version>-arm64.app.tar.gz` with a detached signature, and `latest.json`, which
 the app downloads from `releases/latest/download/latest.json` to learn about new versions. Release notes
 come from `RELEASE_NOTES.md` when present, otherwise from the commits since the previous tag.
+
+`WINDOWS=1 npm run release` also builds the Windows installers, signs them with the same update key and
+lists them in `latest.json`, so the Windows app can update itself. A release made without it has no
+Windows entry, and Windows users stay on their current version.
 
 The update signature uses a key pair separate from Apple's: the private key lives at
 `~/.tauri/markdownviewer.key` (or `TAURI_SIGNING_PRIVATE_KEY_PATH`) and the public key is in
@@ -156,8 +186,10 @@ vendor/               bundled rendering libraries (markdown-it, highlight.js, Ka
 bin/mdview.js         browser mode: tiny local server with live reload (fs.watch + server-sent events)
 src-tauri/            desktop app shell: Rust side (mdv:// file protocol, watcher, menu), config, icons
 src-tauri/cli/mdview  the `mdview` shell script the app installs (opens files via `open -b`)
+src-tauri/cli/mdview.cmd    the Windows `mdview` batch file the app installs
 scripts/stage-frontend.js   copies index.html + vendor/ into dist/ for the app build
 scripts/vendor.js           downloads the pinned rendering libraries into vendor/
 scripts/dist.sh       builds, signs, notarizes and packages the macOS app into release/
+scripts/dist-windows.sh     cross-compiles the Windows installers into release/
 scripts/release.sh    runs dist.sh, signs the update archive and publishes a GitHub release
 ```

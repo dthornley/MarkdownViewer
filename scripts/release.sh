@@ -4,6 +4,8 @@
 #
 #   ./scripts/release.sh            uses the version in package.json
 #   ./scripts/release.sh 1.1.0      bumps package.json and Cargo.toml to 1.1.0 first
+#   WINDOWS=1 ./scripts/release.sh  also cross-compiles and publishes the Windows installers
+#                                   (needs the setup in scripts/dist-windows.sh)
 #
 # Needs: the Apple signing setup from scripts/dist.sh, `gh` logged in, and the updater private
 # key at TAURI_SIGNING_PRIVATE_KEY_PATH (default ~/.tauri/markdownviewer.key). Create the key once
@@ -59,6 +61,19 @@ python3 -c 'import sys,tarfile; sys.exit(any("/._" in n or n.startswith("._") fo
 npx tauri signer sign -f "$KEY" -p "${TAURI_SIGNING_PRIVATE_KEY_PASSWORD:-}" "$TAR" >/dev/null
 [[ -f "$TAR.sig" ]] || { echo "signing produced no $TAR.sig" >&2; exit 1; }
 
+# Windows: the updater downloads and runs the installer itself, so that is the file to sign.
+WIN_ASSETS=()
+if [[ "${WINDOWS:-}" == 1 ]]; then
+  echo "==> Building the Windows installers..."
+  ./scripts/dist-windows.sh
+  for a in x64 arm64; do
+    exe="release/Markdown-Viewer-$VERSION-$a-setup.exe"
+    npx tauri signer sign -f "$KEY" -p "${TAURI_SIGNING_PRIVATE_KEY_PASSWORD:-}" "$exe" >/dev/null
+    [[ -f "$exe.sig" ]] || { echo "signing produced no $exe.sig" >&2; exit 1; }
+    WIN_ASSETS+=("$exe" "$exe.sig")
+  done
+fi
+
 if [[ -f RELEASE_NOTES.md ]]; then
   NOTES=$(cat RELEASE_NOTES.md)
 else
@@ -67,10 +82,16 @@ else
 fi
 
 node -e '
-const [version, notes, sig, url] = process.argv.slice(1);
-const latest = { version, notes, pub_date: new Date().toISOString(), platforms: { [process.env.TARGET]: { signature: require("fs").readFileSync(sig, "utf8").trim(), url } } };
-require("fs").writeFileSync("release/latest.json", JSON.stringify(latest, null, 2) + "\n");
-' "$VERSION" "$NOTES" "$TAR.sig" "https://github.com/$REPO/releases/download/$TAG/$(basename "$TAR")"
+const fs = require("fs");
+const [version, notes, sig, base, tar] = process.argv.slice(1);
+const entry = (file) => ({ signature: fs.readFileSync(`release/${file}.sig`, "utf8").trim(), url: `${base}/${file}` });
+const platforms = { [process.env.TARGET]: { signature: fs.readFileSync(sig, "utf8").trim(), url: `${base}/${tar}` } };
+for (const [target, arch] of [["windows-x86_64", "x64"], ["windows-aarch64", "arm64"]]) {
+  const file = `Markdown-Viewer-${version}-${arch}-setup.exe`;
+  if (fs.existsSync(`release/${file}.sig`)) platforms[target] = entry(file);
+}
+fs.writeFileSync("release/latest.json", JSON.stringify({ version, notes, pub_date: new Date().toISOString(), platforms }, null, 2) + "\n");
+' "$VERSION" "$NOTES" "$TAR.sig" "https://github.com/$REPO/releases/download/$TAG" "$(basename "$TAR")"
 
 echo "==> Tagging and pushing..."
 git tag -a "$TAG" -m "$TAG"
@@ -78,5 +99,5 @@ git push -q origin HEAD
 git push -q origin "$TAG"
 
 echo "==> Creating GitHub release $TAG..."
-gh release create "$TAG" "$DMG" "$ZIP" "$TAR" "$TAR.sig" release/latest.json --title "Markdown Viewer $VERSION" --notes "$NOTES"
+gh release create "$TAG" "$DMG" "$ZIP" "$TAR" "$TAR.sig" ${WIN_ASSETS[@]+"${WIN_ASSETS[@]}"} release/latest.json --title "Markdown Viewer $VERSION" --notes "$NOTES"
 echo "==> Done: $(gh release view "$TAG" --json url --jq .url)"
