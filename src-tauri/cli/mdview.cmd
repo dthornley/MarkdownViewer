@@ -8,7 +8,8 @@ if "%~1"=="-h" goto usage
 if "%~1"=="--help" goto usage
 if "%~1"=="/?" goto usage
 
-set "ARGS=%*"
+rem The arguments are passed on untouched at the end (shift does not change them). Copying
+rem them into a variable first would take a quoted name with an ampersand out of its quotes.
 set "MISSING="
 :check
 if "%~1"=="" goto run
@@ -21,7 +22,7 @@ goto check
 if defined MISSING exit /b 1
 if not exist "%APP%" echo mdview: Markdown Viewer has moved; choose Help - Install Command Line Tool in the app again. 1>&2
 if not exist "%APP%" exit /b 1
-start "" "%APP%" %ARGS%
+start "" "%APP%" %*
 exit /b 0
 
 :usage

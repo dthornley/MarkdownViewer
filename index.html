@@ -1199,7 +1199,7 @@
     // and route each through the same code as a click on its menu item. Find (Ctrl+F, Ctrl+G) is
     // handled above for every platform.
     if (!isMac) {
-      const plain = { n: 'new', o: 'open', r: 'reload', p: 'print', q: 'quit', '[': 'back', ']': 'forward', '=': 'zoom-in', '+': 'zoom-in', '-': 'zoom-out', '0': 'zoom-reset' };
+      const plain = { n: 'new', o: 'open', r: 'reload', p: 'print', w: 'close', q: 'quit', '[': 'back', ']': 'forward', '=': 'zoom-in', '+': 'zoom-in', '-': 'zoom-out', '0': 'zoom-reset' };
       const shifted = { t: 'toc', d: 'theme', w: 'fit-tables', r: 'review', m: 'comment', '+': 'zoom-in' };
       addEventListener('keydown', (e) => {
         const key = e.key.toLowerCase();

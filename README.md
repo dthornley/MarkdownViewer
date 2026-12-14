@@ -69,11 +69,13 @@ The app registers as a viewer for `.md`, `.markdown`, `.mdown` and `.mkd`, so it
 The Windows app is the same shell and does the same things, with these differences:
 
 - Install it with `Markdown-Viewer-<version>-x64-setup.exe` (or `-arm64-` for Windows on ARM) from the [Releases page](https://github.com/dthornley/MarkdownViewer/releases). It installs for the current user without administrator rights. The installer is not code signed, so SmartScreen warns on first run: choose **More info**, then **Run anyway**.
-- Shortcuts use `Ctrl` where the Mac uses `⌘`. **Full Screen** is `F11` and **Exit** is `Ctrl+Q`.
+- Shortcuts use `Ctrl` where the Mac uses `⌘` (`Ctrl+W` closes a window). **Full Screen** is `F11` and **Exit** is `Ctrl+Q`.
 - What the Mac keeps in its application menu is under **Help**: Check for Updates, Make Default Markdown Viewer, Install Command Line Tool and About.
-- Windows does not let an app make itself the default, so **Make Default Markdown Viewer…** explains the two clicks needed and opens Settings › Default apps. The app is already listed under **Open with** for `.md`, `.markdown`, `.mdown` and `.mkd`.
+- Windows does not let an app make itself the default, so **Make Default Markdown Viewer…** explains the two clicks needed and opens Settings › Default apps. The installer registers the app for `.md`, `.markdown`, `.mdown` and `.mkd`, so it is listed under **Open with**; where you have never chosen an app for one of those types, Windows opens it with Markdown Viewer from then on.
 - There are no window tabs (they are a macOS feature); each document has its own window.
 - Closing the last window exits the app, and that document is reopened on the next launch.
+- A document on a network share can only load images and follow links on that same share.
+- Uninstalling leaves `mdview.cmd` behind; delete it from `%LOCALAPPDATA%\Microsoft\WindowsApps` if you installed the command.
 
 ### Building the app
 
@@ -134,7 +136,8 @@ come from `RELEASE_NOTES.md` when present, otherwise from the commits since the 
 
 `WINDOWS=1 npm run release` also builds the Windows installers, signs them with the same update key and
 lists them in `latest.json`, so the Windows app can update itself. A release made without it has no
-Windows entry, and Windows users stay on their current version.
+Windows entry: Windows users stay on their current version, and **Check for Updates…** there reports an
+error instead of an update.
 
 The update signature uses a key pair separate from Apple's: the private key lives at
 `~/.tauri/markdownviewer.key` (or `TAURI_SIGNING_PRIVATE_KEY_PATH`) and the public key is in
